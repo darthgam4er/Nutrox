@@ -1,0 +1,360 @@
+// =============================================================================
+// Nutrox — Prisma schema
+// Portable: runs on SQLite (local dev) AND PostgreSQL (production) unchanged.
+//   - Uses String fields (validated by Zod enums in src/lib/enums.ts) instead of
+//     native DB enums, which SQLite does not support.
+//   - `metadata` on Event is JSON serialized to a String for the same reason.
+// To deploy on PostgreSQL: set provider = "postgresql" + DATABASE_URL, then
+//   `npx prisma migrate deploy`. No model changes required.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// AUTH  (NextAuth/Auth.js Prisma adapter shape + role-based access)
+// role: "CUSTOMER" | "ADMIN"  (see src/lib/enums.ts)
+// ----------------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  passwordHash  String? // null for OAuth-only accounts; bcrypt hash otherwise
+  role          String    @default("CUSTOMER")
+
+  accounts  Account[]
+  sessions  Session[]
+  orders    Order[]
+  addresses Address[]
+  wishlist  WishlistItem[]
+  cartItems CartItem[]
+  reviews   Review[]
+  events    Event[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([role])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ----------------------------------------------------------------------------
+// CATALOG
+// ----------------------------------------------------------------------------
+
+model Category {
+  id          String  @id @default(cuid())
+  name        String
+  slug        String  @unique
+  description String?
+  iconKey     String?
+  parentId    String?
+  parent      Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children    Category[] @relation("CategoryTree")
+  products    Product[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([slug])
+}
+
+model Brand {
+  id       String    @id @default(cuid())
+  name     String    @unique
+  slug     String    @unique
+  logoUrl  String?
+  products Product[]
+}
+
+model Product {
+  id             String  @id @default(cuid())
+  name           String
+  slug           String  @unique
+  description    String
+  // Money stored as integer minor units (centimes) to avoid float errors.
+  priceCents     Int
+  compareAtCents Int?
+  currency       String  @default("MAD")
+  sku            String  @unique
+  stock          Int     @default(0)
+  isActive       Boolean @default(true)
+  isFeatured     Boolean @default(false)
+  badge          String? // "DEAL OF THE DAY", "NEW", "HOT", "BESTSELLER"
+  ratingAvg      Float   @default(0)
+  ratingCount    Int     @default(0)
+
+  weightGrams Int?
+  freightOnly Boolean @default(false)
+
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id])
+  brandId    String?
+  brand      Brand?   @relation(fields: [brandId], references: [id])
+
+  images        ProductImage[]
+  specs         ProductSpec[]
+  orderItems    OrderItem[]
+  wishlistItems WishlistItem[]
+  cartItems     CartItem[]
+  reviews       Review[]
+  events        Event[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  metaTitle       String?
+  metaDescription String?
+
+  @@index([categoryId])
+  @@index([brandId])
+  @@index([isFeatured])
+  @@index([priceCents])
+}
+
+model ProductImage {
+  id        String  @id @default(cuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  alt       String?
+  position  Int     @default(0)
+
+  @@index([productId])
+}
+
+model ProductSpec {
+  id        String  @id @default(cuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  label     String
+  value     String
+  position  Int     @default(0)
+
+  @@index([productId])
+}
+
+// ----------------------------------------------------------------------------
+// COMMERCE
+// status: PENDING | CONFIRMED | FULFILLING | SHIPPED | DELIVERED | CANCELLED | REFUNDED
+// paymentMethod: "COD" (Cash on Delivery) for now; gateway slots in later.
+// ----------------------------------------------------------------------------
+
+model Order {
+  id          String @id @default(cuid())
+  orderNumber String @unique // NTX-2026-000123
+  userId      String?
+  user        User?  @relation(fields: [userId], references: [id])
+  status      String @default("PENDING")
+
+  // Snapshot totals in centimes (never recompute from live product prices)
+  subtotalCents Int
+  shippingCents Int    @default(0)
+  taxCents      Int    @default(0)
+  totalCents    Int
+  currency      String @default("MAD")
+
+  // Payment — Cash on Delivery for launch (Morocco). Gateway fields left for later.
+  paymentMethod String  @default("COD")
+  paymentRef    String? // gateway transaction id when a gateway is added
+
+  // Fulfillment / shipping
+  shippingMethod String?
+  trackingNumber String?
+  carrier        String?
+  shippedAt      DateTime?
+  deliveredAt    DateTime?
+
+  email             String // guest checkout support
+  phone             String?
+  shippingAddressId String?
+  shippingAddress   Address? @relation("ShipTo", fields: [shippingAddressId], references: [id])
+  billingAddressId  String?
+  billingAddress    Address? @relation("BillTo", fields: [billingAddressId], references: [id])
+
+  items     OrderItem[]
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  @@index([userId])
+  @@index([status])
+}
+
+model OrderItem {
+  id        String   @id @default(cuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id])
+
+  nameSnapshot String
+  priceCents   Int
+  quantity     Int
+
+  @@index([orderId])
+}
+
+model Address {
+  id         String  @id @default(cuid())
+  userId     String?
+  user       User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName   String
+  line1      String
+  line2      String?
+  city       String
+  region     String // region/province (e.g. Casablanca-Settat)
+  postalCode String
+  country    String  @default("MA")
+  phone      String?
+  isDefault  Boolean @default(false)
+
+  shipOrders Order[] @relation("ShipTo")
+  billOrders Order[] @relation("BillTo")
+
+  @@index([userId])
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, productId])
+  @@index([userId])
+}
+
+model WishlistItem {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, productId])
+  @@index([userId])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rating    Int // 1..5 (validated in Zod)
+  title     String?
+  body      String?
+  createdAt DateTime @default(now())
+
+  @@unique([productId, userId])
+  @@index([productId])
+}
+
+// ----------------------------------------------------------------------------
+// MARKETING — homepage banners / ads (admin-managed)
+// slot: HERO | PROMO_LEFT | PROMO_RIGHT | STRIP
+// ----------------------------------------------------------------------------
+
+model Banner {
+  id       String  @id @default(cuid())
+  title    String
+  subtitle String?
+  imageUrl String?
+  ctaLabel String?
+  ctaHref  String?
+  slot     String  @default("HERO")
+  isActive Boolean @default(true)
+  position Int     @default(0)
+  startsAt DateTime?
+  endsAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([slot, isActive])
+}
+
+// ----------------------------------------------------------------------------
+// ANALYTICS — first-party event pipeline (powers the admin dashboard)
+// type: PAGE_VIEW | PRODUCT_VIEW | ADD_TO_CART | REMOVE_FROM_CART |
+//       BEGIN_CHECKOUT | PURCHASE | SEARCH | WISHLIST_ADD | BANNER_CLICK | SIGNUP
+// ----------------------------------------------------------------------------
+
+model Event {
+  id         String   @id @default(cuid())
+  type       String
+  sessionId  String
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  productId  String?
+  product    Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  orderId    String?
+  valueCents Int?
+  source     String?
+  metadata   String? // JSON string: { query, results, slot, bannerId, path, referrer }
+  createdAt  DateTime @default(now())
+
+  @@index([type, createdAt])
+  @@index([productId, type])
+  @@index([sessionId])
+  @@index([createdAt])
+}
+
+// ----------------------------------------------------------------------------
+// SETTINGS — admin-editable key/value store (WhatsApp number, store info, …)
+// Read via src/lib/settings.ts; written only from /admin/settings.
+// ----------------------------------------------------------------------------
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
